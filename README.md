@@ -1,39 +1,75 @@
-# agentfleet
+# AgentFleet
 
-<p align="center"><img src="https://media.giphy.com/media/eNjn0dffKMVzWJJrXH/giphy.gif" width="360" alt="Kirk buried in tribbles"><br><sub>GIFs from the official Star Trek channel on GIPHY</sub></p>
+Track Claude Code, ChatGPT Work, Codex and Dot sessions on a local map. Each ship represents one session. Switch between **Apps** and **Projects** to see where the same ship works.
 
-One set of instructions, skills and hooks for every Claude Code and Codex session you run, and a bridge: a local page that shows every session and what waits on you, so no question gets buried while five sessions run.
+![Sixteen ships move from four app planets to four project planets. AF-01 stays selected.](docs/media/sector-map.gif)
 
-## Install
+Blue trails show work. A yellow **?** marks a request. A red **!** marks a block or an error. All images on this page use sample sessions.
 
-<img src="https://media.giphy.com/media/UWzyJVlt59kZyF90YC/giphy.gif" width="240" alt="Sisko: Engage!">
+## Screenshots
 
-```
-git clone https://github.com/adi1mehta/agentfleet.git
+Select an image to open it at full size.
+
+<p align="center">
+  <a href="docs/media/desktop.jpg"><img src="docs/media/desktop.jpg" width="35%" alt="Desktop map with four apps and a question about cart totals"></a>
+  <a href="docs/media/roster.jpg"><img src="docs/media/roster.jpg" width="49%" alt="Fleet roster with the selected session and a request in the inbox"></a>
+  <a href="docs/media/mobile.jpg"><img src="docs/media/mobile.jpg" width="13%" alt="Mobile view with two sessions that need attention"></a>
+</p>
+
+## Try the demo
+
+Run the sample fleet with Python 3. The demo does not read your sessions or install hooks.
+
+```sh
+git clone https://github.com/ksjc1995/agentfleet.git
 cd agentfleet
+python3 tests/preview_fleet.py --ships 1000 --projects 50 --live --demo
+```
+
+Open [the demo](http://127.0.0.1:1702/). Press Ctrl+C in the terminal to stop it.
+
+### Find one ship in a fleet of 1,000
+
+The [large fleet map](docs/media/large-fleet.jpg) shows a sample in orbit. Each planet counts all matching ships. The roster includes every match.
+
+1. Select **List** and then **Needs attention**. The demo shows 97 matches.
+2. Set the status to **Blocked** and the source to **Codex**. Ten ships remain.
+3. Select **AF-575** and switch to **Map**. The mint frame marks the same ship.
+
+![The list narrows from 1,000 ships to 10 blocked Codex sessions. The map highlights AF-575.](docs/media/find-a-ship.gif)
+
+## View local sessions
+
+On macOS, run `bridge/Start-Bridge.command` from the clone. Open [the local map](http://127.0.0.1:1701/). The launcher keeps its data in `.local-map/` and leaves your hooks unchanged.
+
+Select **Session sources** to check which apps report activity. Some cloud tasks can be missing. **Recent** means a ChatGPT Work chat had an update without a current work signal. See the [bridge guide](docs/bridge.md) for source limits, filters and controls.
+
+## Install session instructions and hooks
+
+This step is optional. Run the setup command for each host you use. Keep the clone in place because sessions load files from it.
+
+```sh
 ./setup --host claude
 ./setup --host codex
 ```
 
-Run either `setup` line, or both. Your sessions load the files in this clone, so keep it where you cloned it.
+- **Claude Code** links `~/.claude/CLAUDE.md`, `linear.md`, the rules, hooks and skills to this clone. Setup registers the hooks in `~/.claude/settings.json`.
+- **Codex** gets a copy of `~/.codex/AGENTS.md` built from the prime directives and your captain's log. Setup links the skills. Only Claude Code uses the path rules, `linear.md` and hooks.
+- **Backups** go to `~/.agentfleet/backups/<time>/` before setup replaces a file. A second run keeps the existing links.
 
-- **Claude Code:** `~/.claude/CLAUDE.md`, `linear.md`, `rules/`, the hooks and the skills become links into the clone, and the hooks are registered in `~/.claude/settings.json` if they aren't already.
-- **Codex:** `~/.codex/AGENTS.md` is written from the prime directives plus your captain's log, and the skills are linked into `~/.codex/skills/`. The path rules, `linear.md` and the hooks are Claude Code only.
-- **What it replaces:** each file it swaps out is moved to `~/.agentfleet/backups/<time>/`. Running `setup` again changes nothing.
+Run `git pull` to update the clone. Run `./setup --host codex` again to update the Codex instructions. To undo setup, remove the links and restore the files from the backup directory. The registered Claude Code hooks then do nothing until you remove them.
 
-To update, `git pull` in the clone; Codex also needs `./setup --host codex` again, since its `AGENTS.md` is a copy. To undo, delete the links and move the files back from `~/.agentfleet/backups/`; the hooks `setup` registered in `~/.claude/settings.json` then do nothing until you remove them.
+### Answer Claude Code requests
 
-## Bridge
+After you install the Claude Code hooks, stop the local map and start the bridge from the clone.
 
-```
+```sh
 python3 bridge/serve.py
 ```
 
-Start it yourself, in your own terminal: it prints a link that works once, and opening it lets that browser answer. After pulling a change to the bridge, run `./setup --host claude` again and restart the bridge. Then open `http://127.0.0.1:1701`. Each repo is a planet and each Claude Code session a ship in orbit around it; a red ship waits on you, and "Waiting on you" lists what for. You answer pickers and allow or deny commands from the page, or in the session as before. `docs/bridge.md` says what each color, hail and report means, where it comes from and what clears it.
+Open the one-time link that the terminal prints. The paired browser can answer questions and approve or deny commands. You can also answer in the original session. After a bridge update, run `./setup --host claude` again and restart the bridge. See [browser pairing](docs/bridge.md#pair-your-browser-once-per-start) for details.
 
 ## Prime directives
-
-<img src="https://media.giphy.com/media/L3ut1TkDIqduYKM21D/giphy.gif" width="240" alt="Picard: I'm a role model.">
 
 | File | When a session reads it |
 |---|---|
@@ -44,8 +80,6 @@ Start it yourself, in your own terminal: it prints a link that works once, and o
 Examples in them are neutral. Your own repo names, teammates and real examples go in your captain's log, `~/.agentfleet/captains-log.md`. It stays on your machine with its own git history: Claude Code loads it through the last line of `AGENTS.md`, and `setup --host codex` appends it to Codex's `AGENTS.md`.
 
 ## Academy
-
-<img src="https://media.giphy.com/media/Qtpdtlk9rpb8PKK0ih/giphy.gif" width="240" alt="Spock raises an eyebrow">
 
 `/academy` reads your recent sessions and every project's memories, finds the corrections you keep repeating, and proposes changes: generic lessons as a draft PR to this repo, named ones to your captain's log. It writes nothing until you approve. Its ledger lives in `~/.agentfleet/academy/`. `academy/kobayashi-maru/` will hold the hard eval set; it is empty.
 
