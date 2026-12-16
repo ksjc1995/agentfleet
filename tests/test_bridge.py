@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import signal
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -46,6 +47,8 @@ def fleet(tmp_path):
     env = {
         **os.environ,
         "AGENTFLEET_HOME": str(tmp_path / "home"),
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config"),
+        "CODEX_HOME": str(tmp_path / "codex"),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_AGENTS_FILE": str(agents_file),
         "FAKE_PR_STATE_FILE": str(pr_file),
@@ -103,10 +106,10 @@ class Fleet:
         return decision["decision"]
 
     @contextmanager
-    def start_bridge(self, paired=True):
+    def start_bridge(self, paired=True, local_map=False):
         port = self.env["AGENTFLEET_BRIDGE_PORT"]
         process = subprocess.Popen(
-            [sys.executable, str(SERVER), "--port", port], env=self.env,
+            [sys.executable, str(SERVER), "--port", port, *(["--local-map"] if local_map else [])], env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -571,12 +574,13 @@ def test_only_the_browser_you_paired_can_answer_or_dismiss(fleet):
     with fleet.start_bridge(paired=False) as bridge:
         waiting = fleet.start_answer_hook(request)
         stranger = Bridge(bridge.base, None)
-        [report] = stranger.read_fleet()["reports"]
+        assert stranger.read_fleet()["reports"] == []
         assert stranger.read_fleet()["paired"] is False
         assert stranger.pair("not-the-code") == 403
 
         assert bridge.pair(bridge.pairing_code) == 200
         assert bridge.read_fleet()["paired"] is True
+        [report] = bridge.read_fleet()["reports"]
         assert stranger.pair(bridge.pairing_code) == 403
         hail = bridge.wait_for_answerable_hail()
         assert stranger.answer(hail["request"]["key"], {"behavior": "allow"}) == 403
@@ -706,9 +710,10 @@ def test_an_unpaired_page_sees_no_command_in_full(fleet):
     with fleet.start_bridge(paired=False) as bridge:
         fleet.start_answer_hook(request)
         time.sleep(1.5)
-        [hail] = bridge.read_fleet()["hails"]
-        assert hail.get("request") is None
-        assert hail["text"] == "Bash: make deploy \\"
+        state = bridge.read_fleet()
+        assert state["counts"]["hails"] == 1 and state["hails"] == []
+        assert "make deploy" not in str(state)
+
 
 
 def test_a_second_process_asking_for_the_same_hail_leaves_it_to_the_terminal(fleet):
@@ -735,3 +740,279 @@ def test_a_malformed_body_length_is_refused(fleet, length):
         connection.putheader("Content-Length", length)
         connection.endheaders()
         assert connection.getresponse().status == 400
+
+
+def test_arcade_map_reads_current_and_legacy_sessions(fleet):
+    fleet.agents_file.write_text(json.dumps([
+        dict(sessionId="s1", name="checkout", state="blocked", cwd="/work/projects/api"),
+        dict(sessionId="s2", name="search", state="running", cwd="/work/projects/api"),
+        dict(sessionId="s3", name="cache", status="busy", cwd="/work/projects/web"),
+        dict(sessionId="s4", name="other", state="unrecognized", cwd="/work/projects/web"),
+    ]))
+    with fleet.start_bridge() as bridge:
+        state = bridge.read_fleet()
+        assert state["sync"]["ok"]
+        assert [s["state"] for s in state["ships"]] == ["blocked", "working", "working", "unknown"]
+        assert state["counts"]["idle"] == 0
+        assert state["counts"]["blocked"] == 1
+        assert state["hails"] == []
+        for asset in ["/arcade.js", "/bridge.css", "/pixel.woff2"]:
+            assert bridge.send_request(asset) == 200
+            assert len(bridge.last_body) > 500
+        fleet.send_hook(build_event("Stop", last_assistant_message="Which project?"))
+        assert find_ship(bridge.read_fleet(), "checkout")["state"] == "asks"
+
+
+def test_failed_poll_keeps_last_map_until_claude_recovers(fleet):
+    fleet.set_running_sessions(("s1", "checkout", "/work/projects/api", "busy"))
+    with fleet.start_bridge() as bridge:
+        checked = bridge.read_fleet()["sync"]["checked_at"]
+        fleet.break_session_list()
+        for _ in range(80):
+            snapshot = bridge.read_fleet()
+            if not snapshot["sync"]["ok"]:
+                break
+            time.sleep(0.1)
+        assert snapshot["sync"] == {"ok": False, "checked_at": checked}
+        assert find_ship(snapshot, "checkout")["state"] == "working"
+        fleet.set_running_sessions()
+        for _ in range(80):
+            snapshot = bridge.read_fleet()
+            if snapshot["sync"]["ok"]:
+                break
+            time.sleep(0.1)
+        assert snapshot["sync"]["ok"] and snapshot["sync"]["checked_at"] > checked
+        assert snapshot["ships"] == []
+
+
+def test_view_only_map_keeps_task_text_private(fleet):
+    fleet.set_running_sessions(("s1", "checkout", "/work/projects/api", "idle"))
+    fleet.send_hook(build_event("UserPromptSubmit", prompt="Private task"))
+    fleet.send_hook(build_event("Stop", last_assistant_message="Private report"))
+    with fleet.start_bridge(paired=False) as bridge:
+        state = bridge.read_fleet()
+        assert state["ships"][0]["name"] == "checkout"
+        assert state["counts"]["reports"] == 1 and state["reports"] == []
+        assert "Private" not in str(state) and "/work/projects" not in str(state)
+        assert bridge.pair(bridge.pairing_code) == 200
+        state = bridge.read_fleet()
+        assert state["ships"][0]["mission"] == "Private task"
+        assert state["reports"][0]["text"] == "Private report"
+
+
+def test_interactive_sessions_merge_with_the_cli_and_old_jobs_leave_the_map(fleet):
+    config = Path(fleet.env["CLAUDE_CONFIG_DIR"])
+    records = config / "sessions"
+    records.mkdir(parents=True)
+    for pid, state in [(321, "busy"), (322, "idle"), (323, "shell"), (324, "busy")]:
+        (records / f"{pid}.json").write_text(json.dumps(dict(
+            sessionId=f"s{pid}", pid=pid, version="2.1.0", cwd="/test/editor",
+            name=f"Terminal {pid}", kind="interactive", status=state,
+        )))
+    (records / "431.json").write_text("partial")
+    lsof = fleet.bin_dir / "lsof"
+    lsof.write_text("#!/bin/sh\n" + "".join(
+        f"echo p{pid}\necho n/bin/claude/versions/2.1.0\n" for pid in (321, 322, 323)
+    ) + "echo p324\necho n/bin/other\n")
+    lsof.chmod(0o755)
+    job = config / "jobs/abcdef01/state.json"
+    job.parent.mkdir(parents=True)
+    job.write_text("{}")
+    os.utime(job, (1, 1))
+    fleet.agents_file.write_text(json.dumps([
+        dict(sessionId="s321", cwd="/test/editor", kind="interactive", name="Terminal 321", status="busy"),
+        dict(sessionId="old", name="Dormant", cwd="/test/editor", kind="background", state="blocked", id="abcdef01"),
+    ]))
+    with fleet.start_bridge() as bridge:
+        state = bridge.read_fleet()
+        assert {s["session_id"]:s["state"] for s in state["ships"]} == {
+            "s321":"working", "s322":"idle", "s323":"shell",
+        }
+        assert state["sources"]["claude"]["older"] == 1
+        assert state["sources"]["codex"]["status"] == "unavailable"
+        assert state["sources"]["dot"]["status"] == "unavailable"
+        assert state["counts"]["working"] == 1
+        assert state["counts"]["blocked"] == 0
+        (records / "322.json").unlink()
+        for _ in range(80):
+            if bridge.read_fleet()["counts"]["ships"] == 2:
+                break
+            time.sleep(0.1)
+        assert {s["session_id"] for s in bridge.read_fleet()["ships"]} == {"s321", "s323"}
+
+
+def test_loaded_codex_threads_and_local_dot_task_have_separate_states(fleet):
+    control = Path(fleet.env["CODEX_HOME"]) / "app-server-control/app-server-control.sock"
+    control.parent.mkdir(parents=True)
+    control.touch()
+    proxy = fleet.bin_dir / "codex"
+    proxy.write_text("""#!/usr/bin/env python3
+import json,sys
+assert sys.argv[1:] == ["app-server","proxy"]
+for line in sys.stdin:
+    r = json.loads(line)
+    if "id" not in r: continue
+    if r["method"] == "initialize": result = {}
+    elif r["method"] == "thread/loaded/list": result = {"data":["parent","child","gone"]}
+    else:
+        assert r["method"] == "thread/read" and r["params"]["includeTurns"] is False
+        key = r["params"]["threadId"]
+        status = {"type":"active","activeFlags":["waitingOnApproval"] if key=="child" else []}
+        if key=="gone": status = {"type":"notLoaded"}
+        result = {"thread":{"id":key,"status":status,"cwd":"/test/editor","name":key,"preview":"Private",
+                            "parentThreadId":"parent" if key=="child" else None}}
+    print(json.dumps({"id":r["id"],"result":result}),flush=True)
+""")
+    proxy.chmod(0o755)
+    with subprocess.Popen([sys.executable, str(REPO / "bridge/track.py"), "dot", "Local task", "--",
+                           sys.executable, "-c", "import time; time.sleep(4)"], env=fleet.env) as task:
+        time.sleep(0.3)
+        with fleet.start_bridge(paired=False) as bridge:
+            state = bridge.read_fleet()
+            assert {s["name"]:s["state"] for s in state["ships"]} == {
+                "parent":"working", "child":"blocked", "Local task":"working",
+            }
+            assert find_ship(state,"child")["parent_id"] == find_ship(state,"parent")["session_id"]
+            assert "Private" not in str(state) and "/test/editor" not in str(state)
+            assert state["sources"]["codex"]["status"] == "connected"
+            assert state["sources"]["dot"]["status"] == "local"
+            assert task.wait(timeout=6) == 0
+            for _ in range(80):
+                if bridge.read_fleet()["counts"]["ships"] == 2:
+                    break
+                time.sleep(0.1)
+            assert {s["runtime"] for s in bridge.read_fleet()["ships"]} == {"codex"}
+
+
+def desktop_files(fleet):
+    home = Path(fleet.env["CODEX_HOME"])
+    (home / "sqlite").mkdir(parents=True)
+    fleet.env["AGENTFLEET_DESKTOP_LOGS"] = str(home / "logs")
+    db = sqlite3.connect(home / "sqlite/codex.db")
+    db.executescript("""
+        CREATE TABLE local_thread_catalog (
+           thread_id, host_id, source_kind, conversation_origin, project_id,
+           display_title, source_updated_at, missing_candidate, chatgpt_async_status);
+        CREATE TABLE active_chat_turns (thread_id, account_id, user_id, observed_at_ms);
+    """)
+    settings = sqlite3.connect(home / ".codex-global-state.sqlite")
+    settings.execute("CREATE TABLE settings (scope, key, value)")
+    project = dict(name="editor", rootPaths=["/private/editor"], chatGptBacking=dict(
+        accountId="account", userId="user", projectId="project"))
+    settings.execute("INSERT INTO settings VALUES ('global','local-projects',?)", (json.dumps({"p":project}),))
+    settings.commit()
+    return home, db, settings
+
+
+def test_desktop_map_distinguishes_work_from_recent_chats(fleet):
+    home, db, settings = desktop_files(fleet)
+    now = time.time()
+    for key, age in [("recent", 100), ("active", 3500), ("old", 1900), ("removed", 1), ("other", 1),
+                     ("chat", 3), ("stale", 10), ("other-user", 1)]:
+        db.execute("INSERT INTO local_thread_catalog VALUES (?,?,?,?,?,?,?,?,?)", (
+            key, "chatgpt:account:alien" if key == "other-user" else "chatgpt:account:user", "chatgpt",
+            None if key == "chat" else "tpp", "wrong" if key == "other" else "project", key,
+            now - age, key == "removed", None))
+    for key, who, age in [("active","user",2), ("stale","user",200), ("recent","alien",0)]:
+        db.execute("INSERT INTO active_chat_turns VALUES (?,?,?,?)", (key, "account", who, (now-age)*1000))
+    db.commit()
+    with fleet.start_bridge(paired=False,local_map=True) as bridge:
+        data = bridge.read_fleet()
+        assert {s["name"]:s["state"] for s in data["ships"]} == {
+            "recent":"recent", "stale":"recent", "active":"working"}
+        assert data["counts"]["working"] == 1
+        assert data["sources"]["chatgpt"]["status"] == "partial"
+        assert all(s["repo"]=="editor" and s["runtime"]=="chatgpt" for s in data["ships"])
+        assert "/private/" not in str(data) and "chatgpt:account" not in str(data)
+        db.execute("DELETE FROM active_chat_turns")
+        db.commit()
+        for _ in range(80):
+            if bridge.read_fleet()["counts"]["working"] == 0:
+                break
+            time.sleep(0.1)
+        assert {s["name"] for s in bridge.read_fleet()["ships"]} == {"stale","recent"}
+    with fleet.start_bridge(paired=False) as bridge:
+        assert bridge.read_fleet()["ships"] == []
+    settings.close()
+    db.close()
+
+
+def test_desktop_map_uses_only_fresh_turn_events_and_matching_dot_status(fleet):
+    import datetime
+    home, db, settings = desktop_files(fleet)
+    now = time.time()
+    date = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    folder = home / "logs" / date.strftime("%Y/%m/%d")
+    folder.mkdir(parents=True)
+    events = []
+    for sid, age, status in [("a",1,"active-tpp-turn"), ("b",200,"active-tpp-turn"),
+                             ("c",2,"active-tpp-turn"), ("c",1,"idle")]:
+        when = datetime.datetime.fromtimestamp(now-age, datetime.timezone.utc).isoformat().replace("+00:00","Z")
+        events.append(f"{when} info [electron-message-handler] chatgpt_conversation_refetch_completed "
+                      f"asyncStatus=null conversationId={sid} statusAfter={status} statusBefore=idle\n")
+    for sid in "abc":
+        db.execute("INSERT INTO local_thread_catalog VALUES (?, 'chatgpt:account:user','chatgpt','tpp',"
+                   "'project',?,?,0,NULL)", (sid,sid,now-300))
+    db.commit()
+    (folder / "codex-desktop-sample.log").write_text("unrelated Private message\n"+"".join(events))
+    dots = dict(accountId="account",userId="user",refreshStartedAtMs=now*1000,
+                profilesByThreadId={k:dict(aeon_kind="orbit",status="active") for k in ["root","child","gone"]},
+                threads=[dict(id="root",name="Root",status=dict(type="active"),preview="Private message"),
+                         dict(id="child",name="Child",parentThreadId="root",status=dict(
+                             type="active",activeFlags=["waitingOnApproval"])),
+                         dict(id="gone",name="Gone",status=dict(type="notLoaded"))])
+    settings.execute("INSERT INTO settings VALUES ('test','cloud-aeon-sidebar-cache-v1',?)",(json.dumps(dots),))
+    settings.commit()
+    with fleet.start_bridge(paired=False,local_map=True) as bridge:
+        data = bridge.read_fleet()
+        assert {s["name"]:s["state"] for s in data["ships"]} == {
+            "a":"working","b":"recent","c":"recent","Root":"working","Child":"blocked"}
+        assert find_ship(data,"Child")["parent_id"] == find_ship(data,"Root")["session_id"]
+        assert data["counts"]["working"] == 2 and "Private" not in str(data)
+        assert data["sources"]["dot"]["status"] == "partial"
+    dots["refreshStartedAtMs"] = (now-300)*1000
+    settings.execute("UPDATE settings SET value=? WHERE key='cloud-aeon-sidebar-cache-v1'",(json.dumps(dots),))
+    settings.commit()
+    with fleet.start_bridge(paired=False,local_map=True) as bridge:
+        data = bridge.read_fleet()
+        assert data["sources"]["dot"]["status"] == "unavailable"
+        assert not any(s["runtime"]=="dot" for s in data["ships"])
+    settings.close()
+    db.close()
+
+
+def test_desktop_map_bad_store_does_not_break_other_sources(fleet):
+    home, db, settings = desktop_files(fleet)
+    db.execute("DROP TABLE local_thread_catalog")
+    db.commit()
+    settings.execute("INSERT INTO settings VALUES ('test','cloud-aeon-sidebar-cache-v1','invalid')")
+    settings.commit()
+    fleet.set_running_sessions(("c","Check","/work/api","busy"))
+    with fleet.start_bridge(paired=False,local_map=True) as bridge:
+        data = bridge.read_fleet()
+        assert data["sync"]["ok"] and data["counts"]["working"]==1
+        assert data["sources"]["chatgpt"]["status"]=="unavailable"
+    settings.close()
+    db.close()
+
+
+def test_chatgpt_command_merges_with_recent_chat_then_expires(fleet):
+    home, db, settings = desktop_files(fleet)
+    db.execute("INSERT INTO local_thread_catalog VALUES ('session','chatgpt:account:user','chatgpt','tpp',"
+               "'project','Editor',?,0,NULL)", (time.time(),))
+    db.commit()
+    with subprocess.Popen([sys.executable,str(REPO / "bridge/track.py"),"--session","session","chatgpt",
+                           "Build","--",sys.executable,"-c","import time; time.sleep(3)"],env=fleet.env) as task:
+        time.sleep(.3)
+        with fleet.start_bridge(paired=False,local_map=True) as bridge:
+            state = bridge.read_fleet()
+            assert len(state["ships"]) == 1
+            assert find_ship(state,"Editor")["state"]=="working"
+            assert task.wait(timeout=5)==0
+            for _ in range(80):
+                if bridge.read_fleet()["counts"]["working"] == 0:
+                    break
+                time.sleep(.1)
+            assert find_ship(bridge.read_fleet(),"Editor")["state"] == "recent"
+    settings.close()
+    db.close()

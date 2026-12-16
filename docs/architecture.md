@@ -40,12 +40,32 @@ The repo is public, so the prime directives, skills and docs use neutral example
 | `list-merged-worktrees.py` | `UserPromptSubmit` | When the prompt says "merged", lists worktrees and branches whose pull request merged; extra folders to search go in `~/.agentfleet/repo-globs` |
 | `remind-after-compaction.py` | `SessionStart` after a compaction | Puts the writing section of the prime directives and `rules/code.md` back in front of Claude |
 
+## Local session discovery
+
+`bridge/session_sources.py` merges the Claude command list with live terminal records. It checks the executable for each process ID with one `lsof` call. It reads the modification time of the background job record to separate older jobs from the live map.
+
+The Codex reader connects through `codex app-server proxy` when the local service has a control socket. It asks for loaded thread IDs and reads metadata with `includeTurns` set to false. It never starts a daemon or resumes a thread. The server keeps this list in memory. The browser receives a parent ID when the source supplies one.
+
+`bridge/track.py` runs one local command for a ChatGPT, Codex or Dot task. It writes a temporary activity record and updates it every five seconds. The map ignores records older than 15 seconds. The wrapper removes the record at exit. The runtime label comes from the caller. It is not proof of a connection to a cloud agent.
+
 ## The bridge reads the fleet log and keeps your answers in memory
 
 1. Each session's `fleet-log.py` writes a `ships` row per session and an `entries` row per hail or report into `~/.agentfleet/fleet.db`.
-2. `bridge/serve.py` reads `claude agents --json` every few seconds, to learn which sessions run and whether each is busy, and marks a ship gone when its session no longer appears. About once a minute it asks `gh pr view` about each open PR hail and clears the ones GitHub shows merged or closed.
-3. `bridge/index.html` fetches `/api/fleet` every few seconds and draws the chart, the hails and the reports.
+2. `bridge/serve.py` reads `claude agents --json` every few seconds, to learn which sessions run and whether each is busy, and removes a session when both Claude sources lose it. About once a minute it asks `gh pr view` about each open PR hail and clears the ones GitHub shows merged or closed.
+3. `bridge/arcade.js` fetches `/api/fleet` every three seconds. It draws the ships, project map, session details and messages. The CLI can supply `state` or the older `status` field. The server keeps the last valid map if the CLI fails. The `sync` object gives the check result and the time of the last success. The map flags stale data. An unpaired browser gets session names, IDs, project names, states, runtime and counts. Only a paired browser gets paths, task text, hails and reports.
 4. The page's writes dismiss a hail or mark reports read (`POST /api/entries/<id>/resolve`, `POST /api/reports/resolve?through=<id>`) and answer a request (`POST /api/answers/<key>`).
+
+With `--local-map`, `bridge/desktop_sessions.py` reads two local SQLite databases in read-only mode. A project must have a local folder and a matching account, user and project in the desktop catalog. The bridge reads only Work conversations. It does not fetch their turns. The map can display a conversation title, project name, ID, time and state before pairing.
+
+The reader checks active turns, explicit catalog states and completed ChatGPT status updates in the desktop log. It checks at most the last 192 KiB of each recent desktop log file. It uses the timestamp, conversation ID and state. A fresh active signal expires after 90 seconds. A title change alone can only show a chat as Recent. Recent entries expire after 30 minutes. A Dot profile alone cannot create a ship. The desktop snapshot must have a fresh loaded thread for a linked account. If a source fails, other sources continue to work.
+
+A local command can supply its parent ID with `bridge/track.py --session`. The bridge merges the command with the matching ship. It keeps a block or error visible. When the command ends, the next check uses the desktop state again. The bridge keeps this data in memory and does not copy chat history into the fleet log.
+
+The bridge groups open entry types by session ID once per read. The browser indexes ships by session ID. Search and filters run on the complete list before paging. The map groups the results by runtime or project. It shows up to eight planets and up to ten ships per planet. Screen size sets both limits. The overview reserves space for work and alerts. It includes the selected session. A single planet uses pages in roster order. The roster shows 12 rows per page. Each inbox tab shows eight messages per page. The view keeps the selected session if it still matches. Activity on another project does not require a new star field.
+
+The map uses one canvas for the trails in each orbit. A shared period and angle keep the trails and ships together. The browser keeps the position of each ship that remains in an orbit of the same size. A new ship takes an open position. The map pauses motion when the tab is hidden or a dialog is open. It uses the system motion preference until the user selects a setting.
+
+Run `python3 tests/preview_fleet.py --live` to check the UI on port 1702 with 1,000 sample ships. The preview uses the same files as the bridge. It has no connection to an agent, accepts no answers and makes no changes to the fleet log.
 
 Answers never pass through the fleet log, since any session can write it:
 

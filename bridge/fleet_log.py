@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS entries (
 """
 
 
+def local_map_home():
+    return os.environ.get("AGENTFLEET_HOME") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.realpath(__file__))), ".local-map"
+    )
+
+
 def find_fleet_home():
     return os.environ.get("AGENTFLEET_HOME") or os.path.expanduser("~/.agentfleet")
 
@@ -158,19 +164,21 @@ def mark_ship_left(db, session_id):
 def choose_state(ship, kinds):
     if kinds & set(BLOCKING_KINDS):
         return "asks"
-    if ship["status"] == "working":
-        return "working"
+    if ship["status"] in ("working", "blocked", "shell"):
+        return ship["status"]
     if "pr" in kinds:
         return "asks"
     if "report" in kinds:
         return "report"
-    return "idle"
+    return "unknown" if ship["status"] == "unknown" else "idle"
 
 
-def read_fleet(db):
+def read_fleet(db, additional=()):
     names = {row["session_id"]: row for row in db.execute("SELECT session_id, name, repo FROM ships")}
     entries = [dict(row) for row in db.execute("SELECT * FROM entries WHERE resolved_at IS NULL ORDER BY created_at")]
+    kinds_by_session = {}
     for entry in entries:
+        kinds_by_session.setdefault(entry["session_id"], set()).add(entry["kind"])
         ship = names.get(entry["session_id"])
         entry["ship"] = (ship["name"] if ship else None) or entry["session_id"][:8]
         entry["repo"] = ship["repo"] if ship else None
@@ -180,9 +188,10 @@ def read_fleet(db):
     for row in db.execute("SELECT * FROM ships WHERE status != 'left' ORDER BY repo, name"):
         ship = dict(row)
         ship["name"] = ship["name"] or ship["session_id"][:8]
-        ship["state"] = choose_state(ship, {e["kind"] for e in entries if e["session_id"] == ship["session_id"]})
+        ship["state"] = choose_state(ship, kinds_by_session.get(ship["session_id"], set()))
         ships.append(ship)
 
+    ships.extend(additional)
     planets = {}
     for ship in ships:
         planets.setdefault(ship["repo"] or "unknown", []).append(ship["session_id"])
@@ -197,6 +206,8 @@ def read_fleet(db):
             "ships": len(ships),
             "hails": len(hails),
             "reports": len(reports),
+            "working": sum(ship["state"] == "working" for ship in ships),
+            "blocked": sum(1 for ship in ships if ship["state"] == "blocked"),
             "idle": sum(1 for ship in ships if ship["state"] == "idle"),
         },
     }

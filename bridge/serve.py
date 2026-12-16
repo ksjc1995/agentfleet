@@ -14,8 +14,15 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fleet_log
+import session_sources
 
-PAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "index.html")
+BRIDGE_DIR = os.path.dirname(os.path.realpath(__file__))
+ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/arcade.js": ("arcade.js", "text/javascript; charset=utf-8"),
+    "/bridge.css": ("bridge.css", "text/css; charset=utf-8"),
+    "/pixel.woff2": ("pixel.woff2", "font/woff2"),
+}
 SHIP_POLL_SECONDS = 5
 PR_POLL_SECONDS = 60
 WAIT_SECONDS = 5
@@ -32,20 +39,31 @@ def read_running_sessions():
         return None
 
 
+def session_status(session):
+    state = session.get("state") or session.get("status")
+    if state in ("running", "busy", "working", "active"):
+        return "working"
+    return state if state in ("idle", "blocked", "shell") else "unknown"
+
+
 def refresh_ships(db):
     sessions = read_running_sessions()
-    if sessions is None:
-        return
+    if not isinstance(sessions, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("sessionId"), str) and item["sessionId"] for item in sessions
+    ):
+        return False
+    sessions, source = session_sources.merge_claude(sessions)
     running = set()
     for session in sessions:
         running.add(session["sessionId"])
         fleet_log.save_ship(
             db, session["sessionId"], session.get("cwd"), name=session.get("name"), runtime="claude",
-            status="working" if session.get("status") == "busy" else "idle", left_at=None,
+            status=session_status(session), left_at=None,
         )
     for row in db.execute("SELECT session_id FROM ships WHERE runtime = 'claude' AND status != 'left'").fetchall():
         if row["session_id"] not in running:
             fleet_log.mark_ship_left(db, row["session_id"])
+    return source
 
 
 def read_pull_request_state(url):
@@ -64,22 +82,32 @@ def refresh_pull_requests(db):
                 fleet_log.resolve_entry(db, row["id"])
 
 
-def refresh_fleet(include_pull_requests):
+def refresh_fleet(server, include_pull_requests):
     db = fleet_log.open_log()
-    with db:
-        refresh_ships(db)
-    if include_pull_requests:
-        refresh_pull_requests(db)
-    db.close()
+    try:
+        try:
+            with db:
+                source = refresh_ships(db)
+        except Exception:
+            traceback.print_exc()
+            source = None
+        server.sync = {"ok": bool(source), "checked_at": time.time() if source else server.sync["checked_at"]}
+        ships, sources = session_sources.read_other_sources(server.local_map)
+        sources["claude"] = source or {"status": "unavailable", "older": 0}
+        server.additional = ships, sources
+        if include_pull_requests:
+            refresh_pull_requests(db)
+    finally:
+        db.close()
 
 
-def poll_forever():
+def poll_forever(server):
     last_pr_check = time.time()
     while True:
         time.sleep(SHIP_POLL_SECONDS)
         due = time.time() - last_pr_check >= PR_POLL_SECONDS
         try:
-            refresh_fleet(include_pull_requests=due)
+            refresh_fleet(server, include_pull_requests=due)
         except Exception:
             traceback.print_exc()
         if due:
@@ -176,15 +204,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.verify_local_origin():
             return
-        if self.path == "/":
-            with open(PAGE, "rb") as page:
-                self.send_body(200, "text/html; charset=utf-8", page.read())
+        if self.path in ASSETS:
+            name, content_type = ASSETS[self.path]
+            with open(os.path.join(BRIDGE_DIR, name), "rb") as asset:
+                self.send_body(200, content_type, asset.read())
         elif self.path == "/api/fleet":
             db = fleet_log.open_log()
-            state = fleet_log.read_fleet(db)
+            ships, sources = self.server.additional
+            state = fleet_log.read_fleet(db, ships)
+            state["sources"] = sources
             db.close()
             state["paired"] = self.server.desk.check_key(self.headers.get("X-Bridge-Key"))
-            waits = self.server.desk.list_entry_waits() if state["paired"] else {}
+            state["sync"] = self.server.sync
+            if not state["paired"]:
+                fields = ("session_id", "name", "repo", "state", "runtime", "parent_id", "observed_at", "signal")
+                state["ships"] = [{k: ship[k] for k in fields if k in ship} for ship in state["ships"]]
+                state["reports"] = []
+                state["hails"] = []
+                self.send_json(200, state)
+                return
+            waits = self.server.desk.list_entry_waits()
             for hail in state["hails"]:
                 wait = waits.get(hail["id"])
                 if wait and wait["request_key"] == hail["request_key"] and wait["session_id"] == hail["session_id"]:
@@ -258,6 +297,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -268,11 +308,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=1701)
-    port = parser.parse_args().port
-    refresh_fleet(include_pull_requests=True)
-    threading.Thread(target=poll_forever, daemon=True).start()
+    parser.add_argument("--local-map", action="store_true", help="Use a private data directory for this checkout.")
+    args = parser.parse_args()
+    if args.local_map:
+        os.environ["AGENTFLEET_HOME"] = fleet_log.local_map_home()
+    port = args.port
     server = ThreadingHTTPServer(("127.0.0.1", port), BridgeHandler)
+    server.local_map = args.local_map
     server.desk = AnswerDesk()
+    server.sync = {"ok": False, "checked_at": None}
+    refresh_fleet(server, include_pull_requests=True)
+    threading.Thread(target=poll_forever, args=(server,), daemon=True).start()
     print(f"Bridge on http://127.0.0.1:{port}", flush=True)
     print(f"To answer from the page, open this link once: http://127.0.0.1:{port}/#pair={server.desk.pairing_code}", flush=True)
     server.serve_forever()
